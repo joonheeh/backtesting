@@ -1,0 +1,12 @@
+# data cache
+data/
+
+# environment / secrets
+.env
+*.env
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
