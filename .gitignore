@@ -1,12 +1,23 @@
-# data cache
-data/
-
-# environment / secrets
+# Secrets
 .env
 *.env
+.databento_env
 
-# python
-__pycache__/
-*.pyc
+# Virtual environment
 .venv/
 venv/
+
+# Market data
+data/raw/
+data/processed/
+*.dbn
+*.parquet
+*.csv
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Jupyter
+.ipynb_checkpoints/
