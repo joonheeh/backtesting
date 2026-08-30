@@ -150,6 +150,80 @@ def print_summary(df: pd.DataFrame) -> None:
     )
 
 
+HORIZONS = [10, 25, 50, 100, 250]
+
+
+def add_prediction_targets(
+    df: pd.DataFrame,
+    horizons: list[int] = HORIZONS,
+) -> pd.DataFrame:
+    result = df.copy()
+
+    for horizon in horizons:
+        future_midprice = (
+            result.groupby("instrument_id")["midprice"]
+            .shift(-horizon)
+        )
+
+        change_ticks = (
+            future_midprice - result["midprice"]
+        ) / ES_TICK_SIZE
+
+        result[f"future_change_{horizon}"] = change_ticks
+
+        result[f"target_{horizon}"] = np.select(
+            [
+                change_ticks > 0,
+                change_ticks < 0,
+            ],
+            [1, -1],
+            default=0,
+        )
+
+    return result
+
+
+def analyze_imbalance(
+    df: pd.DataFrame,
+    horizon: int = 50,
+) -> None:
+    analysis_df = df.dropna(
+        subset=[
+            "book_imbalance_l1",
+            f"future_change_{horizon}",
+        ]
+    ).copy()
+
+    analysis_df["imbalance_decile"] = pd.qcut(
+        analysis_df["book_imbalance_l1"],
+        q=10,
+        duplicates="drop",
+    )
+
+    analysis = analysis_df.groupby(
+        "imbalance_decile",
+        observed=True,
+    ).agg(
+        observations=(f"target_{horizon}", "size"),
+        mean_imbalance=("book_imbalance_l1", "mean"),
+        mean_future_change=(
+            f"future_change_{horizon}",
+            "mean",
+        ),
+        probability_up=(
+            f"target_{horizon}",
+            lambda x: (x == 1).mean(),
+        ),
+        probability_down=(
+            f"target_{horizon}",
+            lambda x: (x == -1).mean(),
+        ),
+    )
+
+    print(f"\nL1 imbalance analysis: {horizon}-event horizon")
+    print(analysis.to_string())
+
+
 def main() -> None:
     df = load_data(RAW_PATH)
 
@@ -186,8 +260,18 @@ def main() -> None:
     ).all()
 
     print("All feature validation checks passed.")
-
+    
     print_summary(features)
+
+    if not features.index.is_monotonic_increasing:
+        raise ValueError("Records are not ordered by event timestamp")
+
+    print("\nInstrument counts:")
+    print(features["instrument_id"].value_counts())
+
+    features = add_prediction_targets(features)
+    for horizon in HORIZONS:
+        analyze_imbalance(features, horizon=horizon)
 
     OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     features.to_parquet(OUTPUT_PATH)

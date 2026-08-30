@@ -21,3 +21,6 @@ __pycache__/
 
 # Jupyter
 .ipynb_checkpoints/
+
+# Generated model artifacts
+models/*.joblib
