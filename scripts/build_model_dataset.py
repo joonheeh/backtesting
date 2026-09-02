@@ -24,7 +24,30 @@ DATES = [
 ES_TICK_SIZE = 0.25
 NUMBER_OF_LEVELS = 10
 
+# Keep this for compatibility with the existing Ridge and GBM scripts.
 TARGET_HORIZON = 250
+
+TARGET_HORIZONS = [
+    250,
+    500,
+    1_000,
+    2_500,
+]
+
+MAX_TARGET_HORIZON = max(TARGET_HORIZONS)
+
+TIME_TARGET_SECONDS = [
+    1,
+    2,
+    5,
+    10,
+]
+
+NANOSECONDS_PER_SECOND = 1_000_000_000
+MAX_TIME_TARGET_NS = (
+    max(TIME_TARGET_SECONDS) * NANOSECONDS_PER_SECOND
+)
+
 LOOKBACK = 100
 
 DEFAULT_CHUNK_SIZE = 100_000
@@ -46,11 +69,37 @@ FEATURE_COLUMNS = [
     "event_rate_100",
 ]
 
-TARGET_COLUMNS = [
+LEGACY_TARGET_COLUMNS = [
     "target_long_passive_gross_ticks",
     "target_short_passive_gross_ticks",
     "target_mid_change_ticks",
 ]
+
+MULTI_HORIZON_TARGET_COLUMNS = [
+    column
+    for horizon in TARGET_HORIZONS
+    for column in [
+        f"target_long_passive_gross_ticks_{horizon}",
+        f"target_short_passive_gross_ticks_{horizon}",
+        f"target_mid_change_ticks_{horizon}",
+    ]
+]
+
+TIME_HORIZON_TARGET_COLUMNS = [
+    column
+    for seconds in TIME_TARGET_SECONDS
+    for column in [
+        f"target_long_passive_gross_ticks_{seconds}s",
+        f"target_short_passive_gross_ticks_{seconds}s",
+        f"target_mid_change_ticks_{seconds}s",
+    ]
+]
+
+TARGET_COLUMNS = (
+    LEGACY_TARGET_COLUMNS
+    + MULTI_HORIZON_TARGET_COLUMNS
+    + TIME_HORIZON_TARGET_COLUMNS
+)
 
 
 def required_columns() -> list[str]:
@@ -321,10 +370,6 @@ def calculate_features(rows: pd.DataFrame) -> pd.DataFrame:
         100 / elapsed_seconds_100.replace(0, np.nan)
     )
 
-    future_bid = bid_price.shift(-TARGET_HORIZON)
-    future_ask = ask_price.shift(-TARGET_HORIZON)
-    future_mid = midprice.shift(-TARGET_HORIZON)
-
     result = pd.DataFrame(
         {
             "event_number": rows["event_number"],
@@ -345,17 +390,130 @@ def calculate_features(rows: pd.DataFrame) -> pd.DataFrame:
             "volatility_100": volatility_100,
             "spread_ticks": spread_ticks,
             "event_rate_100": event_rate_100,
-            "target_long_passive_gross_ticks": (
-                future_bid - bid_price
-            ) / ES_TICK_SIZE,
-            "target_short_passive_gross_ticks": (
-                ask_price - future_ask
-            ) / ES_TICK_SIZE,
-            "target_mid_change_ticks": (
-                future_mid - midprice
-            ) / ES_TICK_SIZE,
         }
     )
+
+    for horizon in TARGET_HORIZONS:
+        future_bid_horizon = bid_price.shift(-horizon)
+        future_ask_horizon = ask_price.shift(-horizon)
+        future_mid_horizon = midprice.shift(-horizon)
+
+        long_target = (
+            future_bid_horizon - bid_price
+        ) / ES_TICK_SIZE
+
+        short_target = (
+            ask_price - future_ask_horizon
+        ) / ES_TICK_SIZE
+
+        mid_target = (
+            future_mid_horizon - midprice
+        ) / ES_TICK_SIZE
+
+        if horizon == TARGET_HORIZON:
+            result[
+                "target_long_passive_gross_ticks"
+            ] = long_target
+
+            result[
+                "target_short_passive_gross_ticks"
+            ] = short_target
+
+            result[
+                "target_mid_change_ticks"
+            ] = mid_target
+
+        result[
+            f"target_long_passive_gross_ticks_{horizon}"
+        ] = long_target
+
+        result[
+            f"target_short_passive_gross_ticks_{horizon}"
+        ] = short_target
+
+        result[
+            f"target_mid_change_ticks_{horizon}"
+        ] = mid_target
+
+    timestamp_values = timestamps.to_numpy(
+        dtype="int64"
+    )
+
+    bid_values = bid_price.to_numpy(
+        dtype="float64"
+    )
+
+    ask_values = ask_price.to_numpy(
+        dtype="float64"
+    )
+
+    mid_values = midprice.to_numpy(
+        dtype="float64"
+    )
+
+    number_of_rows = len(rows)
+
+    for seconds in TIME_TARGET_SECONDS:
+        target_timestamps = (
+            timestamp_values
+            + seconds * NANOSECONDS_PER_SECOND
+        )
+
+        future_indices = np.searchsorted(
+            timestamp_values,
+            target_timestamps,
+            side="left",
+        )
+
+        valid_future = future_indices < number_of_rows
+
+        future_bid_time = np.full(
+            number_of_rows,
+            np.nan,
+            dtype="float64",
+        )
+
+        future_ask_time = np.full(
+            number_of_rows,
+            np.nan,
+            dtype="float64",
+        )
+
+        future_mid_time = np.full(
+            number_of_rows,
+            np.nan,
+            dtype="float64",
+        )
+
+        future_bid_time[valid_future] = bid_values[
+            future_indices[valid_future]
+        ]
+
+        future_ask_time[valid_future] = ask_values[
+            future_indices[valid_future]
+        ]
+
+        future_mid_time[valid_future] = mid_values[
+            future_indices[valid_future]
+        ]
+
+        result[
+            f"target_long_passive_gross_ticks_{seconds}s"
+        ] = (
+            future_bid_time - bid_values
+        ) / ES_TICK_SIZE
+
+        result[
+            f"target_short_passive_gross_ticks_{seconds}s"
+        ] = (
+            ask_values - future_ask_time
+        ) / ES_TICK_SIZE
+
+        result[
+            f"target_mid_change_ticks_{seconds}s"
+        ] = (
+            future_mid_time - mid_values
+        ) / ES_TICK_SIZE
 
     return result.replace(
         [np.inf, -np.inf],
@@ -462,7 +620,36 @@ def process_file(
                     ignore_index=True,
                 )
 
-            stop = len(combined) - TARGET_HORIZON
+            if not combined[
+                "ts_event"
+            ].is_monotonic_increasing:
+                raise ValueError(
+                    f"Timestamps are not ordered in "
+                    f"{input_path.name}"
+                )
+
+            event_stop = (
+                len(combined) - MAX_TARGET_HORIZON
+            )
+
+            timestamp_values = combined[
+                "ts_event"
+            ].to_numpy(dtype="int64")
+
+            latest_complete_timestamp = (
+                int(timestamp_values[-1])
+                - MAX_TIME_TARGET_NS
+            )
+
+            time_stop = int(
+                np.searchsorted(
+                    timestamp_values,
+                    latest_complete_timestamp,
+                    side="right",
+                )
+            )
+
+            stop = min(event_stop, time_stop)
 
             if stop <= LOOKBACK:
                 buffer = combined
@@ -500,12 +687,13 @@ def process_file(
                 combined.iloc[stop - 1]["event_number"]
             )
 
-            # Preserve unlabelled rows and their feature history.
-            buffer_length = LOOKBACK + TARGET_HORIZON
+            # Preserve every row whose longest target is not yet
+            # available, plus enough history to rebuild features.
+            buffer_start = max(0, stop - LOOKBACK)
 
             buffer = combined.iloc[
-                -buffer_length:
-            ].copy()
+                buffer_start:
+            ].copy().reset_index(drop=True)
 
             if chunk_number % 20 == 0:
                 print(
@@ -558,7 +746,7 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
 
-    if args.chunk_size <= LOOKBACK + TARGET_HORIZON:
+    if args.chunk_size <= LOOKBACK + MAX_TARGET_HORIZON:
         raise ValueError("Chunk size is too small")
 
     if args.sample_every <= 0:
